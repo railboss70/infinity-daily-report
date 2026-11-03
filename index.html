@@ -169,7 +169,7 @@ details summary{cursor:pointer;font-weight:600;padding:6px 0}
   <!-- WEEK -->
   <section id="tab-week" class="hide">
     <div class="card">
-      <label class="f">Week ending (Saturday)</label>
+      <label class="f">Pay period (Monday – Sunday)</label>
       <select id="w-week"></select>
       <div class="small muted" style="margin-top:6px">You get one invoice per job each week. "Send week" packages each job's Excel billing and its daily reports PDF and opens your phone's share menu, so you can text or email them.</div>
       <div class="btns"><button class="btn primary grow" id="w-send">Send week</button></div>
@@ -291,7 +291,8 @@ const pad = n => String(n).padStart(2,'0');
 const ymd = d => `${d.getFullYear()}-${pad(d.getMonth()+1)}-${pad(d.getDate())}`;
 const parseD = s => { const [y,m,d]=s.split('-').map(Number); return new Date(y,m-1,d); };
 const todayStr = () => ymd(new Date());
-function weekEnd(s){ const d=parseD(s); d.setDate(d.getDate()+((6-d.getDay()+7)%7)); return ymd(d); }
+// Pay period runs Monday through Sunday; a week is named by its Sunday.
+function weekEnd(s){ const d=parseD(s); d.setDate(d.getDate()+((7-d.getDay())%7)); return ymd(d); }
 function weekStart(we){ const d=parseD(we); d.setDate(d.getDate()-6); return ymd(d); }
 const mdy = s => { const d=parseD(s); return `${pad(d.getMonth()+1)}/${pad(d.getDate())}/${String(d.getFullYear()).slice(2)}`; };
 const dayName = s => parseD(s).toLocaleDateString('en-US',{weekday:'short'});
@@ -648,7 +649,7 @@ function renderWeek(){
     if(J.empOrder.length>8) warns.push(`${J.empOrder.length} guys on this job. The billing sheet only holds 8, so the guys past 8 won't make it onto the Excel file.`);
     if(J.codes.length>7) warns.push(`${J.codes.length} cost codes on this job. The billing sheet only holds 7 code columns.`);
     const daysWith = new Set(J.dailies.map(d=>d.date));
-    const missing=[]; for(let i=0;i<7;i++){ const d=parseD(weekStart(cur)); d.setDate(d.getDate()+i); const s=ymd(d); if(!daysWith.has(s) && i>0 && i<6 && !S.dailies.some(x=>x.date===s)) missing.push(dayName(s)); }
+    const missing=[]; for(let i=0;i<7;i++){ const d=parseD(weekStart(cur)); d.setDate(d.getDate()+i); const s=ymd(d); if(!daysWith.has(s) && i<5 && !S.dailies.some(x=>x.date===s)) missing.push(dayName(s)); }
     const empRows = J.empOrder.map(id=>{ const e=empById(id), E=J.emps[id]; let s=0,o=0; for(const c in E.codes){ s+=E.codes[c].st; o+=E.codes[c].ot; } return `<tr><td>${esc(e?.name||id)} <span class="cls">${esc(e?.cls)}</span></td><td>${fmtH(s)}</td><td>${fmtH(o)}</td><td>${E.pd}</td></tr>`; }).join('');
     return `<div class="card" data-job="${esc(k)}">
       <h2><span>Job ${esc(jobLabel(k))}</span><span class="tot" style="color:var(--ink);font-size:16px;text-transform:none;letter-spacing:0">${money(T.total)}</span></h2>
@@ -684,7 +685,7 @@ function lockInvoice(we, job, inv){
   }
 }
 function readInv(job){ const el=document.querySelector(`#w-jobs [data-job="${CSS.escape(job)}"] [data-inv]`); return (el&&el.value.trim())||invFor(WEEK,job,0); }
-function fileBase(we, inv){ const d=parseD(we); d.setDate(d.getDate()+1); return `${String(d.getFullYear()).slice(2)}${pad(d.getMonth()+1)}${pad(d.getDate())}_Infinity_${inv}`; }
+function fileBase(we, inv){ const d=parseD(we); return `${String(d.getFullYear()).slice(2)}${pad(d.getMonth()+1)}${pad(d.getDate())}_Infinity_${inv}`; }
 
 $('#w-jobs').addEventListener('click', async e=>{
   const act=e.target.dataset.act; if(!act) return;
@@ -1011,9 +1012,22 @@ $('#s-addjob').onclick=()=>{ S.settings.jobs.push({num:'',name:''}); persist(); 
   .forEach(([s,k,isNum])=>$(s).addEventListener('input',e=>{ S.settings[k]= isNum? num(e.target.value) : (k==='rep'?e.target.value.toUpperCase():e.target.value.trim()); persist(); }));
 $('#s-backup').onclick=()=>{ const b=new Blob([JSON.stringify(S,null,1)],{type:'application/json'}); const f=new File([b],`infinity-daily-backup-${todayStr()}.json`,{type:'application/json'}); shareOrDownload([f],'Infinity daily backup'); };
 $('#s-restore').onclick=()=>$('#s-restore-file').click();
-$('#s-restore-file').onchange=async e=>{ const f=e.target.files[0]; if(!f) return; try{ const o=JSON.parse(await f.text()); if(!o.settings||!o.dailies) throw new Error('not a backup file'); if(!confirm(`Replace everything on this phone with the backup (${o.dailies.length} dailies)?`)) return; S=o; persist(); D=null; toast('Backup restored'); renderSetup(); }catch(err){ alert('Could not restore: '+err.message); } e.target.value=''; };
+$('#s-restore-file').onchange=async e=>{ const f=e.target.files[0]; if(!f) return; try{ const o=JSON.parse(await f.text()); if(!o.settings||!o.dailies) throw new Error('not a backup file'); if(!confirm(`Replace everything on this phone with the backup (${o.dailies.length} dailies)?`)) return; S=o; migrateWeeks(); persist(); D=null; toast('Backup restored'); renderSetup(); }catch(err){ alert('Could not restore: '+err.message); } e.target.value=''; };
 
 /* ---------- start ---------- */
+function migrateWeeks(){
+  // v3: weeks moved from Sun–Sat to Mon–Sun. Re-key invoice numbers saved under a Saturday.
+  if(S.weekMode) return;
+  {
+    const inv={};
+    for(const k in S.invoices){ const [d,job]=k.split('|'); const dt=parseD(d);
+      if(dt.getDay()===6){ dt.setDate(dt.getDate()+1); const nk=ymd(dt)+'|'+job; if(!(nk in inv)) inv[nk]=S.invoices[k]; } else inv[k]=S.invoices[k]; }
+    S.invoices=inv; S.weekMode='mon-sun';
+    try{ localStorage.setItem(KEY, JSON.stringify(S)); }catch(e){}
+  }
+
+}
+migrateWeeks();
 $('#hdr-logo').src=STX_LOGO;
 window.addEventListener('beforeunload',e=>{ if(dirty){ e.preventDefault(); e.returnValue=''; } });
 openDaily(todayStr(), (S.settings.jobs[0]||{}).num||'');
