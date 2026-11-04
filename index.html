@@ -88,6 +88,10 @@ table.t tr.total td{font-weight:700;border-bottom:0;border-top:2px solid var(--i
 .toast{position:fixed;left:50%;bottom:90px;transform:translateX(-50%);background:#1b222b;color:#fff;padding:10px 16px;border-radius:999px;font-size:14px;z-index:50;opacity:0;transition:opacity .2s;pointer-events:none}
 .toast.show{opacity:1}
 .hide{display:none!important}
+.dlgwrap{position:fixed;inset:0;z-index:45;background:rgba(10,14,20,.6);display:flex;align-items:flex-start;justify-content:center;padding:calc(env(safe-area-inset-top) + 60px) 16px 16px}
+.dlg{background:var(--card);color:var(--ink);border-radius:14px;padding:18px;width:100%;max-width:420px;box-shadow:0 10px 40px rgba(0,0,0,.35)}
+.dlg h3{margin:0 0 4px;font-size:18px}
+.dlg label.f{margin-top:12px}
 .modal{position:fixed;inset:0;z-index:40;background:rgba(10,14,20,.72);display:flex;flex-direction:column}
 .modal .mhead{background:var(--card);padding:calc(env(safe-area-inset-top) + 10px) 16px 10px;display:flex;align-items:center;gap:8px;border-bottom:1px solid var(--line)}
 .modal .mhead b{flex:1}
@@ -127,7 +131,7 @@ details summary{cursor:pointer;font-weight:600;padding:6px 0}
     <div class="card">
       <h2>Labor <span class="tot" id="d-labor-tot"></span></h2>
       <div class="apply">
-        <div class="small muted" style="margin-bottom:6px">Quick fill: put everyone on one code</div>
+        <div class="row" style="justify-content:space-between;margin-bottom:6px"><span class="small muted">Quick fill: put everyone on one code</span><button class="btn small" id="d-addcode">+ Add cost code</button></div>
         <div class="row">
           <select id="qa-code" class="grow"></select>
           <input id="qa-hrs" type="number" inputmode="decimal" step="0.5" placeholder="Hrs" style="width:80px;flex:none">
@@ -202,8 +206,8 @@ details summary{cursor:pointer;font-weight:600;padding:6px 0}
       <div id="s-jobs"></div>
     </div>
     <div class="card">
-      <h2>Write-in cost codes</h2>
-      <div class="small muted" style="margin-bottom:8px">Codes you've written in show up in the dropdown. If a code is missing, call the office for the right number.</div>
+      <h2>Added cost codes <button class="btn small" id="s-addcode">+ Add</button></h2>
+      <div class="small muted" style="margin-bottom:8px">For the rare code that isn't in the 51600 list. Codes added here show up in every cost code dropdown. If you're not sure of a number, call the office.</div>
       <div id="s-write" class="list"></div>
     </div>
     <div class="card">
@@ -235,6 +239,18 @@ details summary{cursor:pointer;font-weight:600;padding:6px 0}
   <div class="mhead"><b id="rv-title">Review daily</b><button class="btn small ghost" id="rv-close">Close</button></div>
   <div class="mbody" id="rv-body"></div>
   <div class="mfoot"><button class="btn" id="rv-edit">Edit</button><button class="btn" id="rv-open">Open PDF</button><button class="btn primary" id="rv-share">Send PDF</button></div>
+</div>
+<div class="dlgwrap hide" id="cc">
+  <div class="dlg" role="dialog" aria-labelledby="cc-h">
+    <h3 id="cc-h">Add a cost code</h3>
+    <div class="small muted">Only for a code that isn't in the list. If you're not sure of the number, call the office first.</div>
+    <label class="f" for="cc-code">Cost code</label>
+    <input id="cc-code" inputmode="numeric" autocomplete="off" placeholder="e.g. 41651">
+    <label class="f" for="cc-desc">Description</label>
+    <input id="cc-desc" autocomplete="off" placeholder="e.g. Salvage">
+    <div id="cc-err" class="warn hide"></div>
+    <div class="btns"><button class="btn grow" id="cc-cancel">Cancel</button><button class="btn primary grow" id="cc-save">Add code</button></div>
+  </div>
 </div>
 <div class="toast" id="toast"></div>
 
@@ -324,19 +340,35 @@ function showTab(t){
 function codeOptions(selected, withBlank=true){
   let h = withBlank ? `<option value="">Pick cost code…</option>` : '';
   h += `<optgroup label="51600 Subcontract Track">` + CODES.map(c=>`<option value="${c[0]}"${c[0]===selected?' selected':''}>${c[0]} ${esc(c[1])}</option>`).join('') + `</optgroup>`;
-  if(S.settings.writeIns.length) h += `<optgroup label="Written in">` + S.settings.writeIns.map(w=>`<option value="${esc(w.code)}"${w.code===selected?' selected':''}>${esc(w.code)} ${esc(w.desc)}</option>`).join('') + `</optgroup>`;
+  if(S.settings.writeIns.length) h += `<optgroup label="Added codes">` + S.settings.writeIns.map(w=>`<option value="${esc(w.code)}"${w.code===selected?' selected':''}>${esc(w.code)} ${esc(w.desc)}</option>`).join('') + `</optgroup>`;
   if(selected && !CODES.some(c=>c[0]===selected) && !S.settings.writeIns.some(w=>w.code===selected)) h += `<option value="${esc(selected)}" selected>${esc(selected)}</option>`;
-  h += `<option value="__write">✎ Write in a code…</option>`;
+  h += `<option value="__write">+ Add a code not in the list…</option>`;
   return h;
 }
+// "Add a cost code" form. Resolves with the code, or null if cancelled.
+let ccResolve=null;
 function askWriteIn(){
-  const v = prompt('Write in the cost code and a short description\n(example: 41651 Salvage)');
-  if(!v) return null;
-  const m = v.trim().match(/^(\S+)\s*(.*)$/); if(!m) return null;
-  const code = m[1], desc = m[2] || '';
-  if(!S.settings.writeIns.some(w=>w.code===code) && !CODES.some(c=>c[0]===code)){ S.settings.writeIns.push({code,desc}); persist(); }
-  return code;
+  $('#cc-code').value=''; $('#cc-desc').value=''; $('#cc-err').classList.add('hide');
+  $('#cc').classList.remove('hide'); setTimeout(()=>$('#cc-code').focus(),50);
+  return new Promise(res=>{ ccResolve=res; });
 }
+function ccClose(val){ $('#cc').classList.add('hide'); const r=ccResolve; ccResolve=null; if(r) r(val); }
+function ccSave(){
+  const code=$('#cc-code').value.trim().replace(/\s+/g,''), desc=$('#cc-desc').value.trim().replace(/\s+/g,' ');
+  const err=m=>{ const e=$('#cc-err'); e.textContent=m; e.classList.remove('hide'); };
+  if(!code) return err('Enter the cost code number.');
+  if(!/^[A-Za-z0-9.\-]{2,12}$/.test(code)) return err('Use just the code number (letters, numbers, dot or dash).');
+  const inList=CODES.find(c=>c[0]===code);
+  if(inList){ toast(`${code} ${inList[1]} is already in the list`); return ccClose(code); }
+  if(!desc) return err('Add a short description so the office knows what it is.');
+  const ex=S.settings.writeIns.find(w=>w.code===code);
+  if(ex) ex.desc=desc; else S.settings.writeIns.push({code,desc});
+  persist(); toast(`Added ${code} ${desc}`); ccClose(code);
+}
+$('#cc-save').onclick=ccSave;
+$('#cc-cancel').onclick=()=>ccClose(null);
+$('#cc').addEventListener('click',e=>{ if(e.target.id==='cc') ccClose(null); });
+['#cc-code','#cc-desc'].forEach(s=>$(s).addEventListener('keydown',e=>{ if(e.key==='Enter'){ e.preventDefault(); if(s==='#cc-code') $('#cc-desc').focus(); else ccSave(); } }));
 
 /* ---------- DAILY editor ---------- */
 let D = null; // working daily
@@ -419,15 +451,20 @@ function updateLaborTot(){
 $('#d-crew').addEventListener('change', e=>{
   const el=e.target;
   if(el.matches('[data-code]') && el.value==='__write'){
-    const code=askWriteIn();
-    readCrewFromDom();
-    const empEl=el.closest('.emp'), li=+el.closest('.line').dataset.li;
-    const c=D.crew[empEl.dataset.emp];
-    const all=[...empEl.querySelectorAll('.line')];
-    // rebuild lines including the edited one
-    c.lines = all.map((x,i)=>({code: i===li ? (code||'') : x.querySelector('[data-code]').value, hrs:x.querySelector('[data-hrs]').value})).filter(l=>l.code||l.hrs!=='');
-    if(!c.lines.length && code) c.lines=[{code,hrs:''}];
-    renderCrew(); $('#qa-code').innerHTML=codeOptions(''); return;
+    const empEl=el.closest('.emp'), empId=empEl.dataset.emp, li=+el.closest('.line').dataset.li;
+    const prev=el.dataset.prev||'';
+    // snapshot this guy's lines (with the old code on the line being changed)
+    const lines=[...empEl.querySelectorAll('.line')].map((x,i)=>({code: i===li ? prev : x.querySelector('[data-code]').value, hrs:x.querySelector('[data-hrs]').value}));
+    askWriteIn().then(code=>{
+      readCrewFromDom();
+      if(code) lines[li].code=code;
+      const c=D.crew[empId] ||= {lines:[],pd:false};
+      c.lines=lines.filter(l=>l.code||l.hrs!=='');
+      if(!c.lines.length && code) c.lines=[{code,hrs:''}];
+      const qa=$('#qa-code').value; renderCrew(); $('#qa-code').innerHTML=codeOptions(qa==='__write'?'':qa);
+      if(code) markDirty();
+    });
+    return;
   }
   readCrewFromDom(); renderCrewSoft(el);
 });
@@ -441,6 +478,7 @@ function renderCrewSoft(el){
   const w=empEl.querySelector('.wk'); w.className='wk'+(wk>ot?' ot':''); w.textContent=`Today ${fmtH(today)} · Week thru today ${fmtH(wk)} hrs${wk>ot?` (${fmtH(wk-ot)} OT)`:''}`;
   updateLaborTot(); updateSummary(); markDirty();
 }
+$('#d-crew').addEventListener('focusin', e=>{ if(e.target.matches('[data-code]')) e.target.dataset.prev=e.target.value; });
 $('#d-crew').addEventListener('click', e=>{
   const empEl=e.target.closest('.emp'); if(!empEl) return;
   if(e.target.matches('[data-addline]')){
@@ -455,7 +493,9 @@ $('#d-crew').addEventListener('click', e=>{
     renderCrew(); markDirty();
   }
 });
-$('#qa-code').addEventListener('change', e=>{ if(e.target.value==='__write'){ const c=askWriteIn(); $('#qa-code').innerHTML=codeOptions(c||''); } });
+$('#qa-code').addEventListener('focusin', e=>{ e.target.dataset.prev=e.target.value; });
+$('#qa-code').addEventListener('change', async e=>{ if(e.target.value==='__write'){ const prev=e.target.dataset.prev||''; const c=await askWriteIn(); readCrewFromDom(); renderCrew(); $('#qa-code').innerHTML=codeOptions(c||prev); } });
+$('#d-addcode').onclick=async()=>{ const qa=$('#qa-code').value; const c=await askWriteIn(); if(!c) return; readCrewFromDom(); renderCrew(); $('#qa-code').innerHTML=codeOptions(qa); };
 $('#qa-apply').onclick=()=>{
   const code=$('#qa-code').value, hrs=$('#qa-hrs').value;
   if(!code || code==='__write'){ toast('Pick a cost code first'); return; }
@@ -1004,6 +1044,7 @@ function bindList(sel, arrName, onChange){
 bindList('#s-crew','crew');
 bindList('#s-classes','classes',e=>{ if(e.target.dataset.f==='rate'){ const sp=e.target.parentElement.querySelector('span:last-of-type'); sp.textContent='OT '+money(num(e.target.value)*num(S.settings.otMult)); } });
 bindList('#s-jobs','jobs');
+$('#s-addcode').onclick=async()=>{ await askWriteIn(); renderSetup(); };
 $('#s-write').addEventListener('click',e=>{ const i=e.target.dataset.rmw; if(i===undefined) return; S.settings.writeIns.splice(+i,1); persist(); renderSetup(); });
 $('#s-addemp').onclick=()=>{ S.settings.crew.push({id:uid(),name:'',cls:S.settings.classes.at(-1)?.cls||'',active:true}); persist(); renderSetup(); };
 $('#s-addcls').onclick=()=>{ S.settings.classes.push({cls:'',rate:0}); persist(); renderSetup(); };
