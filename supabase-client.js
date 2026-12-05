@@ -261,6 +261,10 @@
       const { error } = await sb.from(t).delete().eq('timesheet_id', D.tsId).eq('work_date', D.date); fail('delete daily', error);
     }
     await sb.rpc('recalc_overtime', { p_week_ending: SB.weekEnd(D.date) });
+    // If that was the sheet's last day, remove the now-empty sheet too (its crew rows go with it).
+    const left = await Promise.all(['timesheet_dailies', 'timesheet_entries', 'timesheet_day_crew']
+      .map(t => sb.from(t).select('id', { count: 'exact', head: true }).eq('timesheet_id', D.tsId)));
+    if (left.every(r => !r.error && r.count === 0)) await sb.from('timesheets').delete().eq('id', D.tsId);
   };
 
   SB.submitTimesheet = async tsId => { const { error } = await sb.from('timesheets').update({ status: 'submitted' }).eq('id', tsId); fail('submit', error); };
