@@ -230,7 +230,9 @@
   };
 
   // app daily -> save_timesheet_daily payload. Lines carry plain "hours": the database splits ST/OT at 40/week.
+  // timesheet_id: when editing a saved daily, update that sheet (a supervisor can fix a foreman's daily in place).
   SB.dailyToPayload = (D, invoiceNumber) => ({
+    timesheet_id: UUID.test(D.tsId || '') ? D.tsId : null,
     project_number: D.job, work_date: D.date, travel_hours: num(D.travel),
     work: (D.work || []).slice(0, 5), rep_name: D.rep || null, signature_png: D.sig || null,
     invoice_number: invoiceNumber || null,

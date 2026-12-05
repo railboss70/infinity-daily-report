@@ -191,7 +191,7 @@ input:disabled,select:disabled,button:disabled{opacity:.6}
     </div>
 
     <div class="card">
-      <h2>This week's dailies</h2>
+      <h2>This week's dailies <button class="btn small" id="d-refresh" type="button">Refresh</button></h2>
       <div id="d-list" class="list"></div>
     </div>
   </section>
@@ -202,7 +202,7 @@ input:disabled,select:disabled,button:disabled{opacity:.6}
       <label class="f">Pay period (Monday – Sunday)</label>
       <select id="w-week"></select>
       <div class="small muted" style="margin-top:6px" id="w-next">You get one invoice per job each week, each with its own number from the same yearly list (26-01, 26-02, …). If the crew works three jobs in one week you issue three invoices. "Send week" packages each job's Excel billing and its daily reports PDF and opens your phone's share menu, so you can text or email them.</div>
-      <div class="btns"><button class="btn primary grow" id="w-send">Send week</button></div>
+      <div class="btns"><button class="btn primary grow" id="w-send">Send week</button><button class="btn" id="w-refresh" type="button">Refresh</button></div>
     </div>
     <div id="w-jobs"></div>
   </section>
@@ -427,7 +427,10 @@ function renderDaily(){
   const locked = ex && ex.status && ex.status!=='draft';
   $('#d-exists').classList.toggle('hide', !ex && !READONLY);
   $('#d-exists').textContent = (ex ? `Editing the saved daily for ${jobLabel(D.job)} on ${dayName(D.date)} ${mdy(D.date)}.` : '')
-    + (locked ? ` This week is ${ex.status}${SB.isSupervisor()?'.':', so it is locked until a supervisor sends it back.'}` : '')
+    + (ex && ex.owner && SB.user && ex.owner!==SB.user.id ? ' This is another foreman\'s daily; saving updates his copy.' : '')
+    + (locked ? (SB.isSupervisor()
+        ? (ex.status==='submitted' ? ' This week is waiting for approval. You can still change it before you approve.' : ` This week is ${ex.status}, so it is locked.${ex.status==='approved'?' Send it back on the Week tab to change it.':''}`)
+        : ` This week is ${ex.status}, so it is locked until a supervisor sends it back.`) : '')
     + (READONLY ? ' Offline: showing the last copy saved on this phone. Saving needs a connection.' : '');
   $('#qa-code').innerHTML = codeOptions('');
   renderCrew();
@@ -575,7 +578,7 @@ $('#d-job').onchange=e=>{
   }
   if(v!==D.job){
     if(findDaily(D.date,v) || !dirty){ dirty=false; openDaily(D.date,v); }
-    else { D.job=v; renderDaily(); markDirty(); } // carry current unsaved entry to the other job
+    else { D.job=v; D.id=null; D.tsId=null; D.owner=null; renderDaily(); markDirty(); } // carry current unsaved entry to the other job (as a new daily)
   } else renderJobSelect();
 };
 $('#d-copy').onclick=()=>{
@@ -608,7 +611,8 @@ $('#d-save').onclick=async()=>{
   if(!Object.keys(D.crew).length && !confirm('No one has hours or per diem on this daily. Save anyway?')) return;
   if(READONLY){ toast('No connection. Saving needs the internet.'); return; }
   D.sig = sigData();
-  if(D.rep && D.rep!==S.settings.rep){ S.settings.rep = D.rep; persist(); }
+  const mine = !D.owner || !SB.user || D.owner===SB.user.id;   // fixing someone else's daily must not change your own default rep name
+  if(mine && D.rep && D.rep!==S.settings.rep){ S.settings.rep = D.rep; persist(); }
   const btn=$('#d-save'); btn.disabled=true; btn.textContent='Saving…';
   try{ await SB.saveDaily(D, S.invoices[SB.weekEnd(D.date)+'|'+D.job]);   // sheet, daily, crew, hours, per diem, travel, OT recalculated
        await SB.reloadWeek(S, SB.weekEnd(D.date));                          // picks up the ST/OT split the database made
@@ -624,7 +628,8 @@ function renderDailyList(){
     const h=Object.values(d.crew).reduce((a,c)=>a+c.lines.reduce((x,l)=>x+num(l.hrs),0),0);
     const pd=Object.values(d.crew).filter(c=>c.pd).length;
     const cur = d.date===D.date && d.job===D.job;
-    return `<div class="it"><div><b>${dayName(d.date)} ${mdy(d.date)}</b> · ${esc(jobLabel(d.job))}<div class="small muted">${fmtH(h)} hrs · ${pd} per diem</div></div>
+    const other = d.owner && SB.user && d.owner!==SB.user.id ? ' · another foreman' : '';
+    return `<div class="it"><div><b>${dayName(d.date)} ${mdy(d.date)}</b> · ${esc(jobLabel(d.job))}<div class="small muted">${fmtH(h)} hrs · ${pd} per diem${other}</div></div>
       <div class="row"><button class="btn small" data-pdf="${d.id}">PDF</button>${cur?'':`<button class="btn small" data-open="${d.id}">Open</button>`}<button class="btn small danger" data-del="${d.id}">Delete</button></div></div>`;
   }).join('') : `<div class="muted small">Nothing saved for the week ending ${mdy(we)} yet.</div>`;
 }
@@ -781,7 +786,8 @@ function statusRow(J){
     const b=[];
     if(!READONLY){
       if(t.status==='draft' && (t.owner===me || sup)) b.push(`<button class="btn small navy" data-ts="${t.id}" data-tsact="submit">Submit week</button>`);
-      if(sup && t.status==='submitted'){ b.push(`<button class="btn small navy" data-ts="${t.id}" data-tsact="approve">Approve</button>`); b.push(`<button class="btn small" data-ts="${t.id}" data-tsact="reject">Send back</button>`); }
+      if(sup && t.status==='submitted') b.push(`<button class="btn small navy" data-ts="${t.id}" data-tsact="approve">Approve</button>`);
+      if(sup && (t.status==='submitted' || (t.status==='approved' && !t.invoiceId))) b.push(`<button class="btn small" data-ts="${t.id}" data-tsact="reject">Send back</button>`);
     }
     const who = t.owner && t.owner!==me ? '<span class="small muted">another foreman\'s sheet</span>' : '';
     return `<div class="row" style="margin-top:8px;flex-wrap:wrap"><span class="status ${esc(t.status)}">${esc(STATUS_TXT[t.status]||t.status)}</span>${who}${b.join('')}</div>`;
@@ -801,6 +807,29 @@ $('#w-jobs').addEventListener('click', async e=>{
   }catch(err){ toast(err.message); }
   renderWeek();
 });
+// Pull the latest from the database without leaving what you're doing (an unsaved daily stays as is).
+async function refreshData(weeks){
+  if(READONLY || !STARTED) return;
+  try{
+    if(weeks && weeks.length){ for(const w of weeks) await SB.reloadWeek(S, w); }
+    else { await SB.loadAll(S, '2026-01-01'); }
+  }catch(e){ toast(e.message); return; }
+  if(!$('#tab-week').classList.contains('hide')) renderWeek();
+  if(!$('#tab-daily').classList.contains('hide') && D){ renderDailyList(); updateSummary(); if(!dirty){ const ex=findDaily(D.date,D.job); if(ex && ex.savedAt!==D.savedAt) openDaily(D.date,D.job); } }
+}
+$('#w-refresh').onclick=async e=>{ e.target.disabled=true; await refreshData(); e.target.disabled=false; toast('Up to date'); };
+$('#d-refresh').onclick=async e=>{ e.target.disabled=true; await refreshData(); e.target.disabled=false; toast('Up to date'); };
+// Supervisors: when a foreman saves or submits, reload that week by itself (a second after the last change).
+let LIVE=null, _live, _liveWeeks=new Set();
+function startLive(){
+  stopLive(); if(READONLY || !SB.isSupervisor() || !SB.subscribe) return;
+  try{ LIVE=SB.subscribe(ev=>{
+    const r=ev.new && Object.keys(ev.new).length ? ev.new : (ev.old||{});
+    const w=r.week_ending || (r.work_date ? weekEnd(r.work_date) : null); if(w) _liveWeeks.add(w);
+    clearTimeout(_live); _live=setTimeout(()=>{ const ws=[..._liveWeeks]; _liveWeeks.clear(); refreshData(ws.length?ws:null); },1200);
+  }); }catch(e){ console.warn(e); }
+}
+function stopLive(){ try{ if(LIVE && SB.client && SB.client.removeChannel) SB.client.removeChannel(LIVE); }catch(e){} LIVE=null; }
 async function lockInvoice(we, job, inv){
   const k=we+'|'+job;
   if(S.invoices[k]!==inv){
@@ -1211,7 +1240,7 @@ function migrateWeeks(){
 let STARTED=false, BOOTING=false;
 function hideApp(){ ['daily','week','setup'].forEach(x=>$('#tab-'+x).classList.add('hide')); $('#savebar').classList.add('hide'); document.querySelector('nav').classList.add('hide'); $('#acct').classList.add('hide'); }
 function showLogin(msg){
-  STARTED=false; READONLY=false; hideApp(); closeReview();
+  STARTED=false; READONLY=false; stopLive(); hideApp(); closeReview();
   $('#boot-msg').classList.add('hide'); $('#login').classList.remove('hide');
   const er=$('#li-err'); er.classList.toggle('hide',!msg); er.textContent=msg||'';
 }
@@ -1225,6 +1254,7 @@ function startApp(){
   D=null; dirty=false; WEEK=null;
   showTab('daily');
   requestAnimationFrame(()=>{ if(D) sigLoad(D.sig); });
+  startLive();
 }
 function offlineStart(why){
   const c=(window.SB && SB.cacheRead) ? SB.cacheRead() : null;
