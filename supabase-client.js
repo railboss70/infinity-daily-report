@@ -190,11 +190,32 @@
     return out;
   };
 
+  // Hours (timesheet_entries) and per diem (timesheet_day_crew) link to timesheet_employees, not straight
+  // to timesheets, so the API can't nest them under a timesheet. Fetch them by timesheet id instead,
+  // in pages of 1000 (the API's row limit), and attach them to each sheet.
+  const fetchByTimesheet = async (table, ids) => {
+    const out = [];
+    for (let i = 0; i < ids.length; i += 50) {
+      const chunk = ids.slice(i, i + 50);
+      for (let from = 0; ; from += 1000) {
+        const { data, error } = await sb.from(table).select('*').in('timesheet_id', chunk).order('id').range(from, from + 999);
+        fail('load ' + table, error); out.push(...data);
+        if (data.length < 1000) break;
+      }
+    }
+    return out;
+  };
   SB.loadDailies = async (fromDate) => {
-    let q = sb.from('timesheets').select('id, week_ending, status, created_by, invoice_number, invoice_id, jobs(project_number), timesheet_dailies(*), timesheet_entries(*), timesheet_day_crew(*)').order('week_ending');
+    let q = sb.from('timesheets').select('id, job_id, week_ending, status, created_by, invoice_number, invoice_id, timesheet_dailies(*)').order('week_ending');
     if (fromDate) q = q.gte('week_ending', fromDate);
     const { data, error } = await q; fail('load timesheets', error);
-    const codeById = Object.fromEntries(SB.codes.map(c => [c.id, c]));
+    const ids = data.map(t => t.id);
+    const [entries, dayCrew] = await Promise.all([fetchByTimesheet('timesheet_entries', ids), fetchByTimesheet('timesheet_day_crew', ids)]);
+    const byTs = rows => rows.reduce((m, r) => ((m[r.timesheet_id] ||= []).push(r), m), {});
+    const e = byTs(entries), c = byTs(dayCrew);
+    const jobNum = Object.fromEntries(SB.jobs.map(j => [j.id, j.project_number]));
+    data.forEach(t => { t.timesheet_entries = e[t.id] || []; t.timesheet_day_crew = c[t.id] || []; t.jobs = { project_number: jobNum[t.job_id] || '' }; });
+    const codeById = Object.fromEntries(SB.codes.map(x => [x.id, x]));
     return SB.rowsToDailies(data, codeById);
   };
 

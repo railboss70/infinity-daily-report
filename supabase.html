@@ -675,8 +675,10 @@ function computeWeek(we){
         if(!J.codes.includes(l.code)){ J.codes.push(l.code); }
         if(!J.codeDesc[l.code]) J.codeDesc[l.code] = l.desc || codeLabel(l.code, d.job);
         const before = cum[e.id]||0, after=before+h;
-        const stH = Math.max(0, Math.min(after, st.otAfter) - Math.min(before, st.otAfter));
-        const otH = h - stH;
+        // Saved dailies carry the ST/OT split the database made (40/week, or the manual split on history); use it.
+        const dbSplit = typeof l.st==='number' && typeof l.ot==='number' && Math.abs(l.st+l.ot-h)<1e-6;
+        const stH = dbSplit ? l.st : Math.max(0, Math.min(after, st.otAfter) - Math.min(before, st.otAfter));
+        const otH = dbSplit ? l.ot : h - stH;
         cum[e.id]=after;
         const C = E.codes[l.code] ||= {st:0, ot:0};
         C.st+=stH; C.ot+=otH;
