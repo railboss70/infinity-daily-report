@@ -115,32 +115,40 @@
       if (!e.name || !e.name.trim()) continue;
       const row = { full_name: e.name.trim(), default_class: e.cls || null, active: !!e.active };
       if (!UUID.test(e.id)) {                                   // new row made by the app with a short id
-        if (!SB.isSupervisor()) throw new Error('Only a supervisor can add crew');
-        const { data, error } = await sb.from('employees').insert(row).select('id').single(); fail('add employee', error);
-        const old = e.id; e.id = data.id; SB.remapEmployee && SB.remapEmployee(old, data.id);
+        const { data, error } = await sb.rpc('save_employee', { p_id: null, p_name: row.full_name, p_class: row.default_class, p_active: row.active }); fail('add employee', error);
+        const old = e.id; e.id = data; SB.remapEmployee && SB.remapEmployee(old, data);
       } else {
         const prev = last.crew.find(x => x.id === e.id);
         if (!prev || prev.name !== e.name || prev.cls !== e.cls || prev.active !== e.active) {
-          const { error } = await sb.from('employees').update(row).eq('id', e.id); fail('update employee', error);
+          const { error } = await sb.rpc('save_employee', { p_id: e.id, p_name: row.full_name, p_class: row.default_class, p_active: row.active }); fail('update employee', error);
         }
       }
     }
     for (const prev of last.crew) if (UUID.test(prev.id) && !settings.crew.some(e => e.id === prev.id)) {
-      const { error } = await sb.from('employees').delete().eq('id', prev.id);
-      if (error) await sb.from('employees').update({ active: false }).eq('id', prev.id);   // has history: switch Off
+      const { data, error } = await sb.from('employees').delete().eq('id', prev.id).select('id');
+      if (error || !data || !data.length) await sb.rpc('save_employee', { p_id: prev.id, p_name: prev.name, p_class: prev.cls, p_active: false });   // has history, or not a supervisor: switch Off
     }
-    // jobs (project numbers are text)
+    // jobs (project numbers are text). A new job starts with the standard cost codes (copied by save_job).
+    const newJobs = [];
     for (const j of settings.jobs) {
       if (!j.num || !String(j.num).trim()) continue;
       if (!j._id) {
-        const { data, error } = await sb.from('jobs').insert({ project_number: String(j.num).trim(), name: j.name || '' }).select('id').single();
-        fail('add job', error); j._id = data.id;
+        const { data, error } = await sb.rpc('save_job', { p_id: null, p_number: String(j.num).trim(), p_name: j.name || '' });
+        fail('add job', error); j._id = data; newJobs.push(j);
+        SB.jobs.push({ id: data, project_number: String(j.num).trim(), name: j.name || '' });
       } else {
         const prev = last.jobs.find(x => x._id === j._id);
         if (!prev || prev.num !== j.num || prev.name !== j.name) {
-          const { error } = await sb.from('jobs').update({ project_number: String(j.num).trim(), name: j.name || '' }).eq('id', j._id); fail('update job', error);
+          const { error } = await sb.rpc('save_job', { p_id: j._id, p_number: String(j.num).trim(), p_name: j.name || '' }); fail('update job', error);
+          const sj = SB.jobs.find(x => x.id === j._id); if (sj) { sj.project_number = String(j.num).trim(); sj.name = j.name || ''; }
         }
       }
+    }
+    if (newJobs.length) {
+      const { data, error } = await sb.from('cost_codes').select('*').in('project_id', newJobs.map(j => j._id)).order('code'); fail('load new job codes', error);
+      settings.codesByJob ||= {};
+      for (const j of newJobs) settings.codesByJob[String(j.num).trim()] = data.filter(c => c.project_id === j._id).map(c => [c.code, c.description, c.code_type, c.work_order, c.applies_insurance, c.id]);
+      SB.codes.push(...data);
     }
     // scalars
     const scal = { ot_after_hours: num(settings.otAfter), travel_rate: num(settings.travelRate), insurance_pct: num(settings.ins), next_invoice_number: settings.nextInv };
@@ -184,6 +192,7 @@
           travel: di ? num(di.travel_hours) || '' : '', work: di && di.work ? di.work.slice() : ['', '', '', '', ''],
           rep: di ? di.rep_name || '' : '', sig: di ? di.signature_png || '' : '',
           savedAt: di ? Date.parse(di.saved_at) : 0, status: ts.status, owner: ts.created_by, invoice: ts.invoice_number || '', invoiceId: ts.invoice_id || null, pdfPath: di ? di.pdf_path : null,
+          review: di ? (di.review_status || 'draft') : (['approved', 'invoiced'].includes(ts.status) ? 'approved' : 'draft'), reviewNote: di ? di.review_note || '' : '', weekNote: ts.review_note || '',
         });
       }
     }
@@ -206,7 +215,7 @@
     return out;
   };
   SB.loadDailies = async (fromDate) => {
-    let q = sb.from('timesheets').select('id, job_id, week_ending, status, created_by, invoice_number, invoice_id, timesheet_dailies(*)').order('week_ending');
+    let q = sb.from('timesheets').select('id, job_id, week_ending, status, created_by, invoice_number, invoice_id, review_note, timesheet_dailies(*)').order('week_ending');
     if (fromDate) q = q.gte('week_ending', fromDate);
     const { data, error } = await q; fail('load timesheets', error);
     const ids = data.map(t => t.id);
@@ -270,7 +279,11 @@
   };
 
   SB.submitTimesheet = async tsId => { const { error } = await sb.from('timesheets').update({ status: 'submitted' }).eq('id', tsId); fail('submit', error); };
-  SB.approveTimesheet = async tsId => { const { error } = await sb.from('timesheets').update({ status: 'approved' }).eq('id', tsId); fail('approve', error); };
+  SB.approveTimesheet = async tsId => { const { error } = await sb.from('timesheets').update({ status: 'approved', review_note: null }).eq('id', tsId); fail('approve', error); };
+  // Week sent back to the foreman with a note saying what to fix
+  SB.sendBackWeek = async (tsId, note) => { const { error } = await sb.from('timesheets').update({ status: 'draft', review_note: note || null }).eq('id', tsId); fail('send back', error); };
+  // One daily: action 'submit' (foreman), 'approve' or 'kickback' (supervisor; kickback needs a note)
+  SB.reviewDaily = async (dailyId, action, note) => { const { data, error } = await sb.rpc('review_daily', { p_daily: dailyId, p_action: action, p_note: note || null }); fail(action, error); return data; };
   SB.rejectTimesheet = async tsId => { const { error } = await sb.from('timesheets').update({ status: 'draft' }).eq('id', tsId); fail('reject', error); };
   SB.listTimesheets = async (filter = {}) => {
     let q = sb.from('v_timesheet_totals').select('*').order('week_ending', { ascending: false });

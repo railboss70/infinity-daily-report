@@ -113,6 +113,10 @@ details summary{cursor:pointer;font-weight:600;padding:6px 0}
 .status{display:inline-block;font-size:12px;font-weight:700;border-radius:6px;padding:3px 8px;background:var(--chip);color:var(--muted);text-transform:uppercase;letter-spacing:.5px}
 .status.submitted{background:var(--orange-soft);color:var(--orange)}
 .status.approved,.status.invoiced{color:var(--ok)}
+.status.kicked_back{background:var(--warn-soft);color:var(--warn)}
+.rvbox{margin-top:10px}
+.rvbox .row{flex-wrap:wrap}
+.queue .it{align-items:flex-start}
 input:disabled,select:disabled,button:disabled{opacity:.6}
 </style>
 </head>
@@ -151,6 +155,7 @@ input:disabled,select:disabled,button:disabled{opacity:.6}
         <div><label class="f">Job</label><select id="d-job"></select></div>
       </div>
       <div id="d-exists" class="note hide"></div>
+      <div id="d-review" class="rvbox hide"></div>
       <div class="btns"><button class="btn small" id="d-copy">Copy crew from last daily</button><button class="btn small ghost" id="d-new">Start blank</button></div>
     </div>
 
@@ -204,6 +209,7 @@ input:disabled,select:disabled,button:disabled{opacity:.6}
       <div class="small muted" style="margin-top:6px" id="w-next">You get one invoice per job each week, each with its own number from the same yearly list (26-01, 26-02, …). If the crew works three jobs in one week you issue three invoices. "Send week" packages each job's Excel billing and its daily reports PDF and opens your phone's share menu, so you can text or email them.</div>
       <div class="btns"><button class="btn primary grow" id="w-send">Send week</button><button class="btn" id="w-refresh" type="button">Refresh</button></div>
     </div>
+    <div id="w-queue"></div>
     <div id="w-jobs"></div>
   </section>
 
@@ -211,7 +217,7 @@ input:disabled,select:disabled,button:disabled{opacity:.6}
   <section id="tab-setup" class="hide">
     <div class="card">
       <h2>Crew <button class="btn small" id="s-addemp">+ Add</button></h2>
-      <div class="small muted" style="margin-bottom:8px">The billing sheet holds 8 guys per job per week.</div>
+      <div class="small muted" style="margin-bottom:8px">The billing sheet holds 8 guys per job per week. Add new guys here and pick their class. Turn a guy Off when he leaves the crew.</div>
       <div id="s-crew"></div>
     </div>
     <div class="card">
@@ -266,7 +272,7 @@ input:disabled,select:disabled,button:disabled{opacity:.6}
 <div class="modal hide" id="rv">
   <div class="mhead"><b id="rv-title">Review daily</b><button class="btn small ghost" id="rv-close">Close</button></div>
   <div class="mbody" id="rv-body"></div>
-  <div class="mfoot"><button class="btn" id="rv-edit">Edit</button><button class="btn" id="rv-open">Open PDF</button><button class="btn primary" id="rv-share">Send PDF</button></div>
+  <div class="mfoot"><button class="btn" id="rv-edit">Edit</button><button class="btn" id="rv-open">Open PDF</button><button class="btn primary" id="rv-share">Send PDF</button><button class="btn navy hide" id="rv-submit">Submit to supervisor</button></div>
 </div>
 <div class="dlgwrap hide" id="cc">
   <div class="dlg" role="dialog" aria-labelledby="cc-h">
@@ -278,6 +284,16 @@ input:disabled,select:disabled,button:disabled{opacity:.6}
     <input id="cc-desc" autocomplete="off" placeholder="e.g. Salvage">
     <div id="cc-err" class="warn hide"></div>
     <div class="btns"><button class="btn grow" id="cc-cancel">Cancel</button><button class="btn primary grow" id="cc-save">Add code</button></div>
+  </div>
+</div>
+<div class="dlgwrap hide" id="nt">
+  <div class="dlg" role="dialog" aria-labelledby="nt-h">
+    <h3 id="nt-h">Kick back</h3>
+    <div class="small muted" id="nt-sub">Tell the foreman what to fix. He sees this note on the daily.</div>
+    <label class="f" for="nt-text">Note</label>
+    <textarea id="nt-text" placeholder="e.g. Jorge's hours should be on 51635, not 51636"></textarea>
+    <div id="nt-err" class="warn hide"></div>
+    <div class="btns"><button class="btn grow" id="nt-cancel" type="button">Cancel</button><button class="btn primary grow" id="nt-ok" type="button">Kick back</button></div>
   </div>
 </div>
 <div class="toast" id="toast"></div>
@@ -416,7 +432,7 @@ function openDaily(date, job){
 }
 function renderJobSelect(){
   const sel=$('#d-job');
-  sel.innerHTML = S.settings.jobs.map(j=>`<option value="${esc(j.num)}">${esc(jobLabel(j.num))}</option>`).join('') + (SB.isSupervisor() && !READONLY ? `<option value="__new">+ New job…</option>` : '');
+  sel.innerHTML = S.settings.jobs.map(j=>`<option value="${esc(j.num)}">${esc(jobLabel(j.num))}</option>`).join('') + (!READONLY ? `<option value="__new">+ New job…</option>` : '');
   if(D) sel.value = D.job;
 }
 function renderDaily(){
@@ -439,8 +455,54 @@ function renderDaily(){
   $('#d-rep').value = D.rep || '';
   sigLoad(D.sig);
   renderDailyList();
+  renderReviewBox();
   updateSummary();
 }
+// ---------- daily review: foreman submits, supervisor approves or kicks back with a note ----------
+const REVIEW_TXT={draft:'Not submitted', submitted:'Waiting for review', approved:'Approved', kicked_back:'Kicked back'};
+const isUuid = v => /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(v||'');
+function reviewChip(d){ const r=d.review||'draft'; return `<span class="status ${esc(r)}">${esc(REVIEW_TXT[r]||r)}</span>`; }
+function reviewActions(d){
+  const a=[]; if(!d || READONLY || !isUuid(d.id) || d.status==='invoiced') return a;
+  const mine = SB.user && d.owner===SB.user.id, sup=SB.isSupervisor(), r=d.review||'draft';
+  if(mine && d.status==='draft' && (r==='draft' || r==='kicked_back')) a.push(['submit','Submit daily','navy']);
+  if(sup && r==='submitted'){ a.push(['approve','Approve daily','navy']); a.push(['kickback','Kick back','']); }
+  if(sup && r==='approved' && d.status!=='approved') a.push(['kickback','Kick back','']);
+  return a;
+}
+function renderReviewBox(){
+  const box=$('#d-review'); const ex=D && findDaily(D.date,D.job);
+  if(!ex || !isUuid(ex.id)){ box.classList.add('hide'); box.innerHTML=''; return; }
+  const acts=reviewActions(ex);
+  let h=`<div class="row">${reviewChip(ex)}${acts.map(([k,t,c])=>`<button class="btn small ${c}" data-ra="${k}" type="button">${t}</button>`).join('')}</div>`;
+  if(ex.review==='kicked_back' && ex.reviewNote) h+=`<div class="warn"><b>Kicked back:</b> ${esc(ex.reviewNote)}${SB.user && ex.owner===SB.user.id ? '<br>Fix it, tap Save &amp; review, then Submit daily.' : ''}</div>`;
+  if(ex.weekNote && ex.status==='draft') h+=`<div class="warn"><b>Week sent back:</b> ${esc(ex.weekNote)}</div>`;
+  if(ex.review==='submitted' && SB.user && ex.owner===SB.user.id) h+='<div class="small muted" style="margin-top:6px">Sent to your supervisor. If you change it and save, submit it again.</div>';
+  box.innerHTML=h; box.classList.remove('hide');
+}
+let ntResolve=null;
+function askNote(title, sub, okText){
+  $('#nt-h').textContent=title; $('#nt-sub').textContent=sub; $('#nt-ok').textContent=okText||'Kick back';
+  $('#nt-text').value=''; $('#nt-err').classList.add('hide'); $('#nt').classList.remove('hide'); setTimeout(()=>$('#nt-text').focus(),50);
+  return new Promise(res=>{ ntResolve=res; });
+}
+function ntClose(v){ $('#nt').classList.add('hide'); const r=ntResolve; ntResolve=null; if(r) r(v); }
+$('#nt-cancel').onclick=()=>ntClose(null);
+$('#nt').addEventListener('click',e=>{ if(e.target.id==='nt') ntClose(null); });
+$('#nt-ok').onclick=()=>{ const v=$('#nt-text').value.trim(); if(!v){ const e=$('#nt-err'); e.textContent='Write what needs fixing.'; e.classList.remove('hide'); return; } ntClose(v); };
+async function doReview(d, act){
+  if(act==='submit' && dirty && D && d.date===D.date && d.job===D.job){ toast('Save your changes first, then submit.'); return false; }
+  let note=null;
+  if(act==='kickback'){ note=await askNote('Kick back this daily', `${jobLabel(d.job)} · ${dayName(d.date)} ${mdy(d.date)}. Tell the foreman what to fix. He sees this note on the daily.`); if(!note) return false; }
+  try{ await SB.reviewDaily(d.id, act, note); await SB.reloadWeek(S, weekEnd(d.date)); toast(act==='submit'?'Sent to your supervisor':act==='approve'?'Daily approved':'Kicked back to the foreman'); return true; }
+  catch(e){ toast(e.message); return false; }
+}
+$('#d-review').addEventListener('click', async e=>{
+  const act=e.target.dataset.ra; if(!act) return; const ex=findDaily(D.date,D.job); if(!ex) return;
+  e.target.disabled=true;
+  if(await doReview(ex, act)){ if(!dirty) openDaily(D.date,D.job); else { renderReviewBox(); renderDailyList(); } }
+  e.target.disabled=false;
+});
 function weekHoursBefore(empId){
   // hours this emp worked in the same week on dailies before D (by date, then other jobs same day saved earlier)
   const we = weekEnd(D.date), ws = weekStart(we);
@@ -567,14 +629,19 @@ $('#d-date').onchange=e=>{
   if(!confirmLeave()){ e.target.value=D.date; return; }
   dirty=false; openDaily(e.target.value, D.job);
 };
-$('#d-job').onchange=e=>{
+$('#d-job').onchange=async e=>{
   let v=e.target.value;
   if(v==='__new'){
-    if(!SB.isSupervisor() || READONLY){ e.target.value=D.job; return; }
-    const n=prompt('Job number (example: 26213)'); if(!n){ e.target.value=D.job; return; }
+    if(READONLY){ e.target.value=D.job; return; }
+    const n=prompt('Job number (example: 26213)'); if(!n || !n.trim()){ e.target.value=D.job; return; }
     const nm=prompt('Job name (optional)')||'';
-    if(!S.settings.jobs.some(j=>j.num===n.trim())) S.settings.jobs.push({num:n.trim(),name:nm.trim()});
-    persist(); v=n.trim();
+    if(!S.settings.jobs.some(j=>j.num===n.trim())){
+      S.settings.jobs.push({num:n.trim(),name:nm.trim()});
+      clearTimeout(_t);
+      try{ await SB.syncSettings(S.settings); SB.cacheWrite(S); toast(`Job ${n.trim()} added with the standard cost codes`); }
+      catch(err){ S.settings.jobs=S.settings.jobs.filter(j=>j._id || j.num!==n.trim()); toast(err.message); e.target.value=D.job; renderJobSelect(); return; }
+    }
+    v=n.trim();
   }
   if(v!==D.job){
     if(findDaily(D.date,v) || !dirty){ dirty=false; openDaily(D.date,v); }
@@ -629,7 +696,7 @@ function renderDailyList(){
     const pd=Object.values(d.crew).filter(c=>c.pd).length;
     const cur = d.date===D.date && d.job===D.job;
     const other = d.owner && SB.user && d.owner!==SB.user.id ? ' · another foreman' : '';
-    return `<div class="it"><div><b>${dayName(d.date)} ${mdy(d.date)}</b> · ${esc(jobLabel(d.job))}<div class="small muted">${fmtH(h)} hrs · ${pd} per diem${other}</div></div>
+    return `<div class="it"><div><b>${dayName(d.date)} ${mdy(d.date)}</b> · ${esc(jobLabel(d.job))}<div class="small muted">${fmtH(h)} hrs · ${pd} per diem${other}</div><div style="margin-top:4px">${reviewChip(d)}</div></div>
       <div class="row"><button class="btn small" data-pdf="${d.id}">PDF</button>${cur?'':`<button class="btn small" data-open="${d.id}">Open</button>`}<button class="btn small danger" data-del="${d.id}">Delete</button></div></div>`;
   }).join('') : `<div class="muted small">Nothing saved for the week ending ${mdy(we)} yet.</div>`;
 }
@@ -733,7 +800,19 @@ function weeksAvailable(){
   const set=new Set(S.dailies.map(d=>weekEnd(d.date))); set.add(weekEnd(todayStr()));
   return [...set].sort().reverse();
 }
+function renderQueue(){
+  const q=$('#w-queue'); if(!q) return;
+  if(!SB.isSupervisor() || READONLY){ q.innerHTML=''; return; }
+  const list=S.dailies.filter(d=>d.review==='submitted' && d.status!=='invoiced').sort((a,b)=>a.date<b.date?-1:1);
+  q.innerHTML = list.length ? `<div class="card queue"><h2>Waiting for your review <span class="tot">${list.length}</span></h2><div class="list">${list.map(d=>{ const h=Object.values(d.crew).reduce((a,c)=>a+c.lines.reduce((x,l)=>x+num(l.hrs),0),0); return `<div class="it"><div><b>${dayName(d.date)} ${mdy(d.date)}</b> · ${esc(jobLabel(d.job))}<div class="small muted">${fmtH(h)} hrs</div></div><div class="row"><button class="btn small" data-qopen="${d.id}">Open</button><button class="btn small navy" data-qa="approve" data-qid="${d.id}">Approve</button><button class="btn small" data-qa="kickback" data-qid="${d.id}">Kick back</button></div></div>`; }).join('')}</div></div>` : '';
+}
+$('#w-queue').addEventListener('click', async e=>{
+  const o=e.target.dataset.qopen, a=e.target.dataset.qa, id=e.target.dataset.qid;
+  if(o){ if(!confirmLeave()) return; dirty=false; const x=S.dailies.find(z=>z.id===o); showTab('daily'); openDaily(x.date,x.job); return; }
+  if(a){ const x=S.dailies.find(z=>z.id===id); e.target.disabled=true; await doReview(x,a); renderWeek(); }
+});
 function renderWeek(){
+  renderQueue();
   const sel=$('#w-week'); const ws=weeksAvailable();
   const cur = WEEK && ws.includes(WEEK) ? WEEK : (ws.find(w=>S.dailies.some(d=>weekEnd(d.date)===w)) || ws[0]);
   sel.innerHTML = ws.map(w=>{ const n=S.dailies.filter(d=>weekEnd(d.date)===w).length; return `<option value="${w}">${mdy(weekStart(w))} – ${mdy(w)} · ${n} dailies</option>`; }).join('');
@@ -777,31 +856,41 @@ function renderWeek(){
 }
 $('#w-week').onchange=e=>{ WEEK=e.target.value; renderWeek(); };
 // Timesheets (one per job per week per foreman) behind this job's dailies
-function sheetsFor(J){ const m={}; J.dailies.forEach(d=>{ if(d.tsId) m[d.tsId]={id:d.tsId, status:d.status||'draft', owner:d.owner, invoiceId:d.invoiceId}; }); return Object.values(m); }
+function sheetsFor(J){ const m={}; J.dailies.forEach(d=>{ if(!d.tsId) return; const t=m[d.tsId] ||= {id:d.tsId, status:d.status||'draft', owner:d.owner, invoiceId:d.invoiceId, weekNote:d.weekNote||'', dailies:[]}; t.dailies.push(d); }); return Object.values(m); }
 const STATUS_TXT={draft:'Draft', submitted:'Waiting for approval', approved:'Approved', invoiced:'Invoiced'};
 function statusRow(J){
   const ts=sheetsFor(J); if(!ts.length) return '';
   const sup=SB.isSupervisor(), me=SB.user && SB.user.id;
   return ts.map(t=>{
-    const b=[];
+    const b=[]; const open=t.dailies.some(d=>d.review!=='approved');
     if(!READONLY){
-      if(t.status==='draft' && (t.owner===me || sup)) b.push(`<button class="btn small navy" data-ts="${t.id}" data-tsact="submit">Submit week</button>`);
-      if(sup && t.status==='submitted') b.push(`<button class="btn small navy" data-ts="${t.id}" data-tsact="approve">Approve</button>`);
+      if(t.status==='draft' && t.owner===me) b.push(`<button class="btn small navy" data-ts="${t.id}" data-tsact="submit">Submit week</button>`);
+      if(sup && t.status==='submitted') b.push(`<button class="btn small navy" data-ts="${t.id}" data-tsact="approve"${open?' disabled':''}>Approve week</button>`);
       if(sup && (t.status==='submitted' || (t.status==='approved' && !t.invoiceId))) b.push(`<button class="btn small" data-ts="${t.id}" data-tsact="reject">Send back</button>`);
     }
     const who = t.owner && t.owner!==me ? '<span class="small muted">another foreman\'s sheet</span>' : '';
-    return `<div class="row" style="margin-top:8px;flex-wrap:wrap"><span class="status ${esc(t.status)}">${esc(STATUS_TXT[t.status]||t.status)}</span>${who}${b.join('')}</div>`;
+    const ok=t.dailies.filter(d=>d.review==='approved').length, kb=t.dailies.filter(d=>d.review==='kicked_back').length;
+    const count=`<span class="small muted">${ok} of ${t.dailies.length} dailies approved${kb?` · ${kb} kicked back`:''}${sup && t.status==='submitted' && open?' · approve each daily first':''}</span>`;
+    const wn = t.weekNote && t.status==='draft' ? `<div class="warn" style="width:100%"><b>Week sent back:</b> ${esc(t.weekNote)}</div>` : '';
+    return `<div class="row" style="margin-top:8px;flex-wrap:wrap"><span class="status ${esc(t.status)}">${esc(STATUS_TXT[t.status]||t.status)}</span>${who}${b.join('')}</div><div class="row" style="flex-wrap:wrap;margin-top:4px">${count}${wn}</div>`;
   }).join('');
 }
 $('#w-jobs').addEventListener('click', async e=>{
   const a=e.target.dataset.tsact; if(!a) return; const id=e.target.dataset.ts;
-  if(a==='submit' && !confirm('Submit this week for approval? After that, only a supervisor can send it back for changes.')) return;
-  if(a==='reject' && !confirm('Send this week back to the foreman as a draft so it can be changed?')) return;
+  const own=S.dailies.filter(d=>d.tsId===id);
+  let note=null;
+  if(a==='submit'){
+    const kb=own.filter(d=>d.review==='kicked_back');
+    if(kb.length){ toast(`Fix the kicked-back daily first (${kb.map(d=>dayName(d.date)).join(', ')}), then submit it.`); return; }
+    if(!confirm('Submit this week for approval? Any daily not submitted yet is submitted too. After that, only a supervisor can send it back.')) return;
+  }
+  if(a==='approve' && own.some(d=>d.review!=='approved')){ toast('Approve each daily first, then approve the week.'); return; }
+  if(a==='reject'){ note=await askNote('Send the week back', 'Tell the foreman what to fix. The week goes back to him as a draft.', 'Send back'); if(!note) return; }
   e.target.disabled=true;
   try{
-    if(a==='submit') await SB.submitTimesheet(id);
+    if(a==='submit'){ for(const d of own) if(isUuid(d.id) && (d.review||'draft')==='draft') await SB.reviewDaily(d.id,'submit'); await SB.submitTimesheet(id); }
     if(a==='approve') await SB.approveTimesheet(id);
-    if(a==='reject') await SB.rejectTimesheet(id);
+    if(a==='reject') await SB.sendBackWeek(id, note);
     await SB.reloadWeek(S, WEEK);
     toast(a==='submit'?'Week submitted for approval':a==='approve'?'Week approved':'Sent back as a draft');
   }catch(err){ toast(err.message); }
@@ -1012,6 +1101,7 @@ let RV=null;
 function dailyPdfName(d){ return `Daily_${d.job}_${d.date}.pdf`; }
 async function showReview(d){
   if(!d) return; RV=d;
+  $('#rv-submit').classList.toggle('hide', !reviewActions(d).some(a=>a[0]==='submit' && SB.user && d.owner===SB.user.id));
   $('#rv-title').textContent=`${jobLabel(d.job)} · ${dayName(d.date)} ${mdy(d.date)}`;
   const body=$('#rv-body'); body.innerHTML='<div class="muted" style="color:#fff;text-align:center;padding:40px">Building PDF…</div>';
   $('#rv').classList.remove('hide'); document.body.style.overflow='hidden';
@@ -1020,6 +1110,7 @@ async function showReview(d){
 }
 function closeReview(){ $('#rv').classList.add('hide'); document.body.style.overflow=''; }
 $('#rv-close').onclick=closeReview;
+$('#rv-submit').onclick=async()=>{ if(!RV) return; const b=$('#rv-submit'); b.disabled=true; if(await doReview(RV,'submit')){ closeReview(); if(D && !dirty) openDaily(D.date,D.job); } b.disabled=false; };
 $('#rv-edit').onclick=()=>{ closeReview(); if(RV && (RV.date!==D.date||RV.job!==D.job)){ if(!confirmLeave()) return; dirty=false; openDaily(RV.date,RV.job); } window.scrollTo(0,0); };
 $('#rv-share').onclick=async()=>{ if(!RV) return; const f=await buildDailiesPdf([RV], dailyPdfName(RV)); if(!READONLY) SB.uploadPdf(f, RV).catch(console.warn); await shareOrDownload([f], `Infinity Track daily · ${jobLabel(RV.job)} · ${mdy(RV.date)}`); };
 $('#rv-open').onclick=async()=>{ if(!RV) return; const w=window.open('','_blank'); const f=await buildDailiesPdf([RV], dailyPdfName(RV)); if(!READONLY) SB.uploadPdf(f, RV).catch(console.warn); const u=URL.createObjectURL(f); if(w) w.location.href=u; else location.href=u; };
@@ -1133,25 +1224,26 @@ async function buildInvoicePdf(J, we, inv){
 let RATEHIST=null;
 function renderSetup(){
   const st=S.settings, canEdit=SB.isSupervisor() && !READONLY, dis=canEdit?'':' disabled';
+  const crewEdit=!READONLY, cdis=crewEdit?'':' disabled';
   const clsOpts = sel => st.classes.map(c=>`<option${c.cls===sel?' selected':''}>${esc(c.cls)}</option>`).join('');
   $('#s-crew').innerHTML = st.crew.map((e,i)=>`<div class="row" style="margin-bottom:8px" data-i="${i}">
-    <input data-f="name" value="${esc(e.name)}" class="grow" placeholder="Name"${dis}>
-    <select data-f="cls" style="width:80px;flex:none"${dis}>${clsOpts(e.cls)}</select>
-    <label class="pd" title="Active"><input type="checkbox" data-f="active" ${e.active?'checked':''}${dis}> On</label>
+    <input data-f="name" value="${esc(e.name)}" class="grow" placeholder="Name"${cdis}>
+    <select data-f="cls" style="width:80px;flex:none"${cdis}>${clsOpts(e.cls)}</select>
+    <label class="pd" title="Active"><input type="checkbox" data-f="active" ${e.active?'checked':''}${cdis}> On</label>
     ${canEdit?'<button class="x" data-rm>×</button>':''}</div>`).join('');
   $('#s-classes').innerHTML = ratesHtml();
   $('#s-raise').innerHTML = raiseHtml();
   if(!RATEHIST && !READONLY) SB.loadRateHistory().then(h=>{ RATEHIST=h; if(!$('#tab-setup').classList.contains('hide')) $('#s-classes').innerHTML=ratesHtml(); }).catch(console.warn);
   $('#s-jobs').innerHTML = st.jobs.map((j,i)=>`<div class="row" style="margin-bottom:8px" data-i="${i}">
-    <input data-f="num" value="${esc(j.num)}" style="width:100px;flex:none" placeholder="Job #"${dis}>
-    <input data-f="name" value="${esc(j.name)}" class="grow" placeholder="Job name"${dis}>
-    ${canEdit?'<button class="x" data-rm>×</button>':''}</div>`).join('');
+    <input data-f="num" value="${esc(j.num)}" style="width:100px;flex:none" placeholder="Job #"${cdis}>
+    <input data-f="name" value="${esc(j.name)}" class="grow" placeholder="Job name"${cdis}>
+    </div>`).join('');
   const jobNumById=Object.fromEntries((SB.jobs||[]).map(j=>[j.id,j.project_number]));
   const wi=(SB.codes||[]).filter(c=>c.is_write_in);
   $('#s-write').innerHTML = wi.length ? wi.map(c=>`<div class="it"><span><b>${esc(c.code)}</b> ${esc(c.description)}</span><span class="small muted">Job ${esc(jobNumById[c.project_id]||'')}</span></div>`).join('') : '<div class="small muted">None yet.</div>';
   $('#s-otm').value=st.otMult; $('#s-otafter').value=st.otAfter; $('#s-pd').value=st.perDiem; $('#s-tr').value=st.travelRate; $('#s-ins').value=st.ins; $('#s-inv').value=st.nextInv;
   ['#s-otafter','#s-tr','#s-ins','#s-inv'].forEach(s=>$(s).disabled=!canEdit);
-  $('#s-addemp').classList.toggle('hide',!canEdit); $('#s-addjob').classList.toggle('hide',!canEdit); $('#s-addcode').classList.toggle('hide',READONLY);
+  $('#s-addemp').classList.toggle('hide',!crewEdit); $('#s-addjob').classList.toggle('hide',!crewEdit); $('#s-addcode').classList.toggle('hide',READONLY);
   $('#s-rep').value=st.rep; $('#s-email').value=st.email||''; $('#s-rep').disabled=READONLY; $('#s-email').disabled=READONLY;
   $('#s-migrate').disabled=READONLY;
 }
@@ -1205,8 +1297,8 @@ function bindList(sel, arrName, onChange){
 bindList('#s-crew','crew');
 bindList('#s-jobs','jobs');
 $('#s-addcode').onclick=async()=>{ await askWriteIn(); renderSetup(); };
-$('#s-addemp').onclick=()=>{ if(!SB.isSupervisor()||READONLY) return; S.settings.crew.push({id:uid(),name:'',cls:S.settings.classes.at(-1)?.cls||'',active:true}); persist(); renderSetup(); };
-$('#s-addjob').onclick=()=>{ if(!SB.isSupervisor()||READONLY) return; S.settings.jobs.push({num:'',name:''}); persist(); renderSetup(); };
+$('#s-addemp').onclick=()=>{ if(READONLY) return; S.settings.crew.push({id:uid(),name:'',cls:S.settings.classes.at(-1)?.cls||'',active:true}); persist(); renderSetup(); };
+$('#s-addjob').onclick=()=>{ if(READONLY) return; S.settings.jobs.push({num:'',name:''}); persist(); renderSetup(); };
 [['#s-otm','otMult',true],['#s-otafter','otAfter',true],['#s-pd','perDiem',true],['#s-tr','travelRate',true],['#s-ins','ins',true],['#s-inv','nextInv'],['#s-rep','rep'],['#s-email','email']]
   .forEach(([s,k,isNum])=>$(s).addEventListener('input',e=>{ S.settings[k]= isNum? num(e.target.value) : (k==='rep'?e.target.value.toUpperCase():e.target.value.trim()); persist(); }));
 $('#s-backup').onclick=()=>{ const b=new Blob([JSON.stringify(S,null,1)],{type:'application/json'}); const f=new File([b],`infinity-daily-backup-${todayStr()}.json`,{type:'application/json'}); shareOrDownload([f],'Infinity daily backup'); };
