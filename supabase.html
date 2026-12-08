@@ -919,22 +919,29 @@ function startLive(){
   }); }catch(e){ console.warn(e); }
 }
 function stopLive(){ try{ if(LIVE && SB.client && SB.client.removeChannel) SB.client.removeChannel(LIVE); }catch(e){} LIVE=null; }
+// Saves the invoice in the database and returns its number. A billing file (Excel / Invoice PDF)
+// is only built after this succeeds, so a number that went out on a file is always saved,
+// and the next week can't reuse it. Already-issued weeks just return their saved number.
 async function lockInvoice(we, job, inv){
   const k=we+'|'+job;
-  if(S.invoices[k]!==inv){
-    S.invoices[k]=inv;
-    // move counter past anything used
-    S.settings.nextInv=firstFreeInv(S.settings.nextInv); persist();
-    if(window.SB && SB.refreshNextInv && !READONLY) SB.refreshNextInv(S).catch(()=>{});
-  }
-  // Supervisors: freeze the invoice in the database (issue_invoice) once every sheet for this job/week is approved.
-  if(READONLY || !SB.isSupervisor()) return;
-  const J=computeWeek(we)[job]; if(!J) return;
-  const ts=sheetsFor(J); if(!ts.length || ts.every(t=>t.invoiceId)) return;
-  if(ts.some(t=>t.status!=='approved' && !t.invoiceId)){ toast(`Invoice ${inv} not issued yet: approve job ${job}'s week first.`); return; }
-  try{ await SB.issueInvoice(job, we, inv); await SB.reloadWeek(S, we); await SB.refreshNextInv(S); toast(`Invoice ${inv} issued for job ${job}`); }
-  catch(e){ toast(e.message); }
+  const J=computeWeek(we)[job]; const ts=J?sheetsFor(J):[];
+  if(ts.length && ts.every(t=>t.invoiceId) && S.invoices[k]) return S.invoices[k];
+  if(READONLY) throw new Error(`Invoice for job ${job} isn't saved yet. Get signal and try again.`);
+  if(!SB.isSupervisor()) throw new Error(`The Excel billing and Invoice PDF for job ${job} come from your supervisor after he approves the week. You can still send the Dailies PDF.`);
+  if(!ts.length) throw new Error(`No saved dailies for job ${job} this week.`);
+  const notApproved=ts.filter(t=>t.status!=='approved' && !t.invoiceId);
+  if(notApproved.length) throw new Error(`Approve job ${job}'s week first. The invoice number is saved when you download after approving.`);
+  await SB.issueInvoice(job, we, inv);
+  await SB.reloadWeek(S, we);
+  try{ await SB.refreshNextInv(S); }catch(e){}
+  const saved=S.dailies.find(d=>weekEnd(d.date)===we && d.job===job && d.invoice);
+  const got=saved ? saved.invoice : null;
+  if(got) S.invoices[k]=got;
+  if(!got) throw new Error(`Invoice for job ${job} did not save. Tap Refresh and try again.`);
+  toast(`Invoice ${got} saved for job ${job}`);
+  return got;
 }
+function savedInv(we, job){ const J=computeWeek(we)[job]; const ts=J?sheetsFor(J):[]; return ts.length && ts.every(t=>t.invoiceId) ? S.invoices[we+'|'+job]||null : null; }
 function readInv(job){ const el=document.querySelector(`#w-jobs [data-job="${CSS.escape(job)}"] [data-inv]`); return (el&&el.value.trim())||invFor(WEEK,job,0); }
 function fileBase(we, inv){ const d=parseD(we); return `${String(d.getFullYear()).slice(2)}${pad(d.getMonth()+1)}${pad(d.getDate())}_Infinity_${inv}`; }
 
@@ -944,26 +951,30 @@ $('#w-jobs').addEventListener('click', async e=>{
   e.target.disabled=true;
   try{
     let file;
-    if(act==='xlsx'){ await lockInvoice(WEEK,job,inv); file=await buildXlsx(J,WEEK,inv); }
-    if(act==='dailies') file=await buildDailiesPdf(J.dailies, `${fileBase(WEEK,inv)}_Dailies.pdf`);
-    if(act==='invpdf'){ await lockInvoice(WEEK,job,inv); file=await buildInvoicePdf(J,WEEK,inv); }
+    if(act==='xlsx'){ const n=await lockInvoice(WEEK,job,inv); file=await buildXlsx(computeWeek(WEEK)[job]||J,WEEK,n); }
+    if(act==='dailies') file=await buildDailiesPdf(J.dailies, `${fileBase(WEEK,savedInv(WEEK,job)||('job'+job))}_Dailies.pdf`);
+    if(act==='invpdf'){ const n=await lockInvoice(WEEK,job,inv); file=await buildInvoicePdf(computeWeek(WEEK)[job]||J,WEEK,n); }
     await shareOrDownload([file], `Infinity Track · Job ${job} · week ending ${mdy(WEEK)}`);
-  }catch(err){ console.error(err); alert('Could not build the file: '+err.message); }
+  }catch(err){ console.error(err); alert(err.message); }
   e.target.disabled=false; renderWeek();
 });
 $('#w-send').onclick=async()=>{
   const jobs=computeWeek(WEEK); const keys=Object.keys(jobs); if(!keys.length){ toast('No dailies this week'); return; }
   const btn=$('#w-send'); btn.disabled=true; btn.textContent='Building files…';
   try{
-    const files=[];
+    const files=[]; const skipped=[];
     for(const k of keys){
-      const inv=readInv(k); await lockInvoice(WEEK,k,inv);
-      files.push(await buildXlsx(jobs[k],WEEK,inv));
-      files.push(await buildDailiesPdf(jobs[k].dailies, `${fileBase(WEEK,inv)}_Dailies.pdf`));
+      let n=null;
+      try{ n=await lockInvoice(WEEK,k,readInv(k)); }
+      catch(e){ if(SB.isSupervisor() && !READONLY) throw e; skipped.push(k); }   // foremen: dailies only
+      const J=computeWeek(WEEK)[k]||jobs[k];
+      if(n) files.push(await buildXlsx(J,WEEK,n));
+      files.push(await buildDailiesPdf(J.dailies, `${fileBase(WEEK,n||('job'+k))}_Dailies.pdf`));
     }
+    if(skipped.length) toast('Sending the daily reports. The Excel billing comes from your supervisor after he approves the week.');
     const total=keys.reduce((a,k)=>a+jobs[k].totals.total,0);
     await shareOrDownload(files, `Infinity Track billing, week ending ${mdy(WEEK)}: ${keys.length} job(s), ${money(total)}`);
-  }catch(err){ console.error(err); alert('Could not build the files: '+err.message); }
+  }catch(err){ console.error(err); alert(err.message); }
   btn.disabled=false; btn.textContent='Send week'; renderWeek();
 };
 async function shareOrDownload(files, text){

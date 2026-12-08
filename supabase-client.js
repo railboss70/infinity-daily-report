@@ -263,6 +263,10 @@
   SB.reloadWeek = async (S, weekEnding) => {
     const fresh = (await SB.loadDailies(weekEnding)).filter(d => SB.weekEnd(d.date) === weekEnding);
     S.dailies = S.dailies.filter(d => SB.weekEnd(d.date) !== weekEnding).concat(fresh);
+    // keep the saved invoice numbers for this week in step with the database
+    S.invoices ||= {};
+    Object.keys(S.invoices).forEach(k => { if (k.startsWith(weekEnding + '|')) delete S.invoices[k]; });
+    fresh.forEach(d => { if (d.invoice) S.invoices[weekEnding + '|' + d.job] = d.invoice; });
     SB.cacheWrite(S); return fresh;
   };
 
